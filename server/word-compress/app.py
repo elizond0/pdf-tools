@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import io
 import json
+import posixpath
 import zipfile
 from urllib.parse import quote
 
@@ -15,6 +16,7 @@ from fastapi.responses import Response
 from compressor import (
     MAX_BATCH_UPLOAD,
     CompressError,
+    compress_pdf_lossless,
     process_one,
     safe_out_name,
 )
@@ -62,6 +64,30 @@ async def compress_single(fileInput: UploadFile = File(...)):
     )
 
 
+@app.post("/api/v1/word/compress-pdf-lossless")
+async def compress_pdf(fileInput: UploadFile = File(...)):
+    raw = await fileInput.read()
+    orig_name = fileInput.filename or "未命名.pdf"
+    try:
+        out, changed = compress_pdf_lossless(raw, orig_name)
+    except CompressError as e:
+        return Response(
+            content=json.dumps({"error": str(e)}, ensure_ascii=False).encode("utf-8"),
+            status_code=400,
+            media_type="application/json",
+        )
+    return Response(
+        content=out,
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": _content_disposition(safe_out_name(orig_name, ".pdf")),
+            "X-Compress-Stats": json.dumps({
+                "origBytes": len(raw), "outBytes": len(out), "changed": changed,
+            }),
+        },
+    )
+
+
 @app.post("/api/v1/word/compress-batch")
 async def compress_batch(fileInput: list[UploadFile] = File(...), names: str | None = Form(None)):
     orig_names: list[str] = []
@@ -80,14 +106,24 @@ async def compress_batch(fileInput: list[UploadFile] = File(...), names: str | N
         name = orig_names[idx] if idx < len(orig_names) else (uf.filename or "未命名.docx")
         try:
             if total > MAX_BATCH_UPLOAD:
-                raise CompressError("整批超过 200 MB 上限")
-            res = process_one(raw, name)
-            items.append({
-                "in": name, "out": res.out_name, "ok": True,
-                "origBytes": res.orig_bytes, "outBytes": len(res.data),
-                "images": len(res.images), "normalizedFrom": res.normalized_from,
-                "_data": res.data,
-            })
+                raise CompressError("整批超过 300 MB 上限")
+            ext = posixpath.splitext(name)[1].lower()
+            if ext == ".pdf":
+                out, changed = compress_pdf_lossless(raw, name)
+                items.append({
+                    "in": name, "out": safe_out_name(name, ".pdf"), "ok": True,
+                    "origBytes": len(raw), "outBytes": len(out),
+                    "images": 0, "normalizedFrom": None, "pdfLosslessChanged": changed,
+                    "_data": out,
+                })
+            else:
+                res = process_one(raw, name)
+                items.append({
+                    "in": name, "out": res.out_name, "ok": True,
+                    "origBytes": res.orig_bytes, "outBytes": len(res.data),
+                    "images": len(res.images), "normalizedFrom": res.normalized_from,
+                    "_data": res.data,
+                })
         except CompressError as e:
             items.append({"in": name, "ok": False, "error": str(e)})
 

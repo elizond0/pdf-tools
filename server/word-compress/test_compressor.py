@@ -12,9 +12,11 @@ from PIL import Image
 from docx import Document
 
 from compressor import (
+    MAX_BATCH_UPLOAD,
     MAX_IMAGE_BYTES,
     CompressError,
     compress_image_bytes,
+    compress_pdf_lossless,
     normalize_docx_bytes,
     process_one,
     safe_out_name,
@@ -123,8 +125,54 @@ def test_process_one_and_invalid():
     assert safe_out_name("a/b/合同.doc") == "合同.docx"
 
 
+def test_thumbnail_rel_cleanup():
+    """删除 docProps/thumbnail 后必须同步清理 _rels/.rels，确保输出可正常打开。"""
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "含缩略图.docx")
+        parts = _make_docx(src, _big_jpeg(), _small_png())
+        assert "docProps/thumbnail.jpeg" in parts
+        assert b"thumbnail.jpeg" in parts["_rels/.rels"]
+        res = process_one(open(src, "rb").read(), "含缩略图.docx")
+        d = Document(io.BytesIO(res.data))
+        assert d.paragraphs[0].text == "标题 · 格式无损验证"
+        z = zipfile.ZipFile(io.BytesIO(res.data))
+        assert b"thumbnail.jpeg" not in z.read("_rels/.rels")
+
+
+def test_compress_pdf_lossless():
+    """qpdf 无损重构：未压缩对象流可安全变小，损坏文件原样返回或抛错。"""
+    import subprocess
+    from reportlab.pdfgen import canvas
+    assert MAX_BATCH_UPLOAD == 300 * 1024 * 1024
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "a.pdf")
+        fat = os.path.join(td, "fat.pdf")
+        c = canvas.Canvas(src)
+        c.drawString(72, 720, "Lossless PDF check 12345")
+        c.showPage()
+        c.save()
+        subprocess.run(
+            ["qpdf", "--stream-data=uncompress", "--object-streams=disable", src, fat],
+            check=True, capture_output=True,
+        )
+        raw = open(fat, "rb").read()
+        out, changed = compress_pdf_lossless(raw, "a.pdf")
+        assert changed and len(out) < len(raw)
+        assert out.startswith(b"%PDF-")
+        # 已压缩的 PDF 压不动时原样返回，不改变内容
+        out2, changed2 = compress_pdf_lossless(out, "a.pdf")
+        assert out2 == out and not changed2
+    try:
+        compress_pdf_lossless(b"not a pdf", "bad.pdf")
+        raise AssertionError("应抛出 CompressError")
+    except CompressError:
+        pass
+
+
 if __name__ == "__main__":
     test_compress_image_bytes()
     test_normalize_docx_bytes_lossless_text_and_media_limit()
     test_process_one_and_invalid()
-    print("ALL PASS: 3/3")
+    test_thumbnail_rel_cleanup()
+    test_compress_pdf_lossless()
+    print("ALL PASS: 5/5")

@@ -19,7 +19,7 @@ from PIL import Image
 # ---------- 显式规则常量 ----------
 MAX_IMAGE_BYTES = 500 * 1024          # 500 KB = 512000 B，严格小于该值
 MAX_SINGLE_UPLOAD = 100 * 1024 * 1024  # 单文件 100 MB
-MAX_BATCH_UPLOAD = 200 * 1024 * 1024   # 整批 200 MB
+MAX_BATCH_UPLOAD = 300 * 1024 * 1024   # 整批 300 MB（覆盖 250 MB 混合包）
 IMAGE_QUALITY_STEPS = (82, 72, 62, 52, 42, 35)
 IMAGE_SIDE_STEPS = (0, 1920, 1600, 1280, 1024)  # 0 = 保持原尺寸
 VECTOR_EXTS = frozenset({".emf", ".wmf"})
@@ -27,6 +27,7 @@ ANIMATED_EXTS = frozenset({".gif"})
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 CONVERTIBLE_EXTS = frozenset({".doc", ".docx", ".wps", ".rtf", ".odt"})
 SOFFICE_TIMEOUT = 120
+QPDF_TIMEOUT = 120
 
 DEFAULT_CONTENT_TYPES = {
     ".jpeg": "image/jpeg",
@@ -182,8 +183,12 @@ def _referenced_media(zf: zipfile.ZipFile) -> set[str]:
     return refs
 
 
-def _rewrite_rels(rels_bytes: bytes, renames: dict[str, str]) -> bytes:
-    """把 rels 中旧 media Target 替换为新路径（保持其余字节不变）。"""
+def _rewrite_rels(rels_bytes: bytes, renames: dict[str, str], skip_targets: set[str] | None = None) -> bytes:
+    """把 rels 中旧 media Target 替换为新路径，并移除指向已删除部件的关系。"""
+    if skip_targets:
+        for t in skip_targets:
+            pat = rb'<Relationship\b[^>]*\bTarget="[^"]*' + re.escape(t.encode("utf-8")) + rb'"[^>]*/>'
+            rels_bytes = re.sub(pat, b"", rels_bytes)
     if not renames:
         return rels_bytes
 
@@ -200,19 +205,24 @@ def _rewrite_rels(rels_bytes: bytes, renames: dict[str, str]) -> bytes:
     return re.sub(rb'Target="([^"]+)"', repl, rels_bytes)
 
 
-def _ensure_content_types(ct_bytes: bytes, new_exts: set[str]) -> bytes:
-    """若改写了图片扩展名，补齐 [Content_Types].xml 的 Default 声明。"""
-    missing = [e for e in sorted(new_exts) if e and f'Extension="{e.lstrip(".")}"' not in ct_bytes.decode("utf-8", errors="replace")]
-    if not missing:
-        return ct_bytes
+def _ensure_content_types(ct_bytes: bytes, new_exts: set[str], skip_parts: set[str] | None = None) -> bytes:
+    """若改写了图片扩展名，补齐 [Content_Types].xml 的 Default 声明；移除已删除部件的 Override。"""
     text = ct_bytes.decode("utf-8", errors="replace")
+    changed = False
+    for part in sorted(skip_parts or ()):
+        tag = f'<Override PartName="/{part}"'
+        if tag in text:
+            text = re.sub(r'<Override\b[^>]*\bPartName="/' + re.escape(part) + r'"[^>]*/>', "", text)
+            changed = True
+    missing = [e for e in sorted(new_exts) if e and f'Extension="{e.lstrip(".")}"' not in text]
     add = "".join(
         f'<Default Extension="{e.lstrip(".")}" ContentType="{DEFAULT_CONTENT_TYPES[e]}"/>'
         for e in missing if e in DEFAULT_CONTENT_TYPES
     )
-    if not add:
-        return ct_bytes
-    return text.replace("</Types>", add + "</Types>").encode("utf-8")
+    if add:
+        text = text.replace("</Types>", add + "</Types>")
+        changed = True
+    return text.encode("utf-8") if changed else ct_bytes
 
 
 def normalize_docx_bytes(src: bytes) -> tuple[bytes, list[ImageStat]]:
@@ -249,6 +259,7 @@ def normalize_docx_bytes(src: bytes) -> tuple[bytes, list[ImageStat]]:
 
         out = io.BytesIO()
         new_exts = {posixpath.splitext(v)[1].lower() for v in renames.values()}
+        skip_targets = {posixpath.basename(s) for s in skip}
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
             for info in zin.infolist():
                 name = info.filename
@@ -258,9 +269,9 @@ def normalize_docx_bytes(src: bytes) -> tuple[bytes, list[ImageStat]]:
                     data = replacements[name]
                     out_name = renames.get(name, name)
                 elif name.endswith(".rels"):
-                    data, out_name = _rewrite_rels(zin.read(name), renames), name
+                    data, out_name = _rewrite_rels(zin.read(name), renames, skip_targets), name
                 elif name == "[Content_Types].xml":
-                    data, out_name = _ensure_content_types(zin.read(name), new_exts), name
+                    data, out_name = _ensure_content_types(zin.read(name), new_exts, skip), name
                 else:
                     data, out_name = zin.read(name), name  # OOXML 主部件逐字节保留
                 zi = zipfile.ZipInfo(out_name, date_time=info.date_time)
@@ -318,3 +329,35 @@ def process_one(data: bytes, filename: str) -> CompressResult:
         images=stats,
         normalized_from=orig_ext,
     )
+
+
+def compress_pdf_lossless(data: bytes, filename: str = "") -> tuple[bytes, bool]:
+    """qpdf 严格无损对象流重构：不降采样、不重编码图片。
+
+    返回 (输出字节, 是否真正压缩)。加密/损坏/压不动时原样返回 (data, False)。
+    """
+    if len(data) > MAX_SINGLE_UPLOAD:
+        raise CompressError("单文件超过 100 MB 上限")
+    if not data.startswith(b"%PDF-"):
+        raise CompressError("不是有效的 PDF 文件")
+    with tempfile.TemporaryDirectory(prefix="wc_pdf_") as td:
+        inp = os.path.join(td, "in.pdf")
+        outp = os.path.join(td, "out.pdf")
+        with open(inp, "wb") as f:
+            f.write(data)
+        try:
+            proc = subprocess.run(
+                ["qpdf", "--object-streams=generate", "--stream-data=compress", inp, outp],
+                capture_output=True, timeout=QPDF_TIMEOUT, check=False,
+            )
+        except FileNotFoundError as e:
+            raise CompressError("服务端缺少 qpdf，无法执行 PDF 无损压缩") from e
+        except subprocess.TimeoutExpired as e:
+            raise CompressError("PDF 无损压缩超时（120 秒）") from e
+        if proc.returncode != 0 or not os.path.isfile(outp):
+            return data, False
+        with open(outp, "rb") as f:
+            res = f.read()
+        if len(res) >= len(data):
+            return data, False
+        return res, True
