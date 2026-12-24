@@ -155,7 +155,7 @@ button.sec{background:none;border:1px solid var(--line);border-radius:8px;paddin
     <div id="pOut"></div>
   </div>
 </main>
-<footer data-build="v4.0 · 2026-12-24 10:38 新增批量工作台：批量 Word 转 PDF 与 Word 无损压缩">托管于 GitHub Pages · 本地工具纯前端处理 · 服务端批量功能上传 NAS 处理<br><span id="ver">v4.0 · 2026-12-24 10:38 新增批量工作台：批量 Word 转 PDF 与 Word 无损压缩</span></footer>
+<footer data-build="v4.0.1 · 2026-12-24 10:56 修复批量状态与 NAS 检测异步时序差">托管于 GitHub Pages · 本地工具纯前端处理 · 服务端批量功能上传 NAS 处理<br><span id="ver">v4.0.1 · 2026-12-24 10:56 修复批量状态与 NAS 检测异步时序差</span></footer>
 
 <script src="vendor/pdf-lib.min.js"></script>
 <script src="vendor/pdf.min.js"></script>
@@ -556,7 +556,8 @@ function refreshNasState(){
       BATCH[kind].busy || BATCH[kind].files.length === 0 || !on;
   }
 }
-setInterval(refreshNasState, 4000);
+// detectNas() 异步完成会写入 NAS.url，但主脚本不回调本块；高频轻量刷新避免前 4 秒误报离线
+setInterval(refreshNasState, 500);
 refreshNasState();
 
 function bindBatchDrop(kind){
