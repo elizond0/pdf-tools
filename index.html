@@ -60,6 +60,26 @@ button.back{background:none;border:0;color:var(--muted);font-size:13px;cursor:po
 a.dl{display:inline-block;background:var(--ok);color:#fff;border-radius:10px;padding:10px 18px;margin-top:10px;text-decoration:none;font-size:14px}
 a:focus-visible,button:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--pri);outline-offset:2px}
 footer{text-align:center;color:var(--muted);font-size:12px;padding:20px}
+/* ===== 批量工作台（独立标签页，不改常规工具卡片样式）===== */
+.tabs{display:flex;gap:8px;border-bottom:1px solid var(--line);margin-bottom:16px}
+.tab{background:none;border:0;border-bottom:2px solid transparent;padding:11px 18px;font:600 14px var(--font-body);color:var(--muted);cursor:pointer;min-height:44px}
+.tab.on{color:var(--pri);border-bottom-color:var(--pri)}
+.pane{display:none}.pane.on{display:block}
+.subtabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.subtab{background:var(--card-2);border:1px solid var(--line);border-radius:10px;padding:9px 14px;font:600 13px var(--font-body);color:var(--txt);cursor:pointer;min-height:44px}
+.subtab.on{background:var(--pri);border-color:var(--pri);color:#fff}
+.bcard{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;box-shadow:0 2px 12px rgba(31,41,55,.05)}
+.bcard h2{font:700 18px/1.3 var(--font-display);margin-bottom:4px;display:flex;align-items:center;gap:10px}
+.bcard .desc{font-size:13px;color:var(--muted);margin-bottom:14px}
+.bar{height:8px;border-radius:99px;background:var(--card-2);overflow:hidden;margin:10px 0}
+.bar i{display:block;height:100%;width:0;background:var(--pri);transition:width .25s}
+.note{font-size:12px;color:var(--muted);background:var(--card-2);border-left:3px solid var(--pri);padding:8px 12px;border-radius:0 8px 8px 0;margin-top:10px;overflow-wrap:anywhere}
+.nasline{display:inline-flex;align-items:center;gap:6px;font-size:12px;padding:4px 10px;border-radius:99px;background:var(--card-2);color:var(--muted)}
+.nasline.ok{color:var(--ok)}.nasline.bad{color:var(--err)}
+.filelist .f .meta{font-family:var(--font-mono);font-size:12px;color:var(--muted);white-space:nowrap}
+.filelist .f .rm{color:var(--err);cursor:pointer;padding:6px 8px;background:transparent;border:0;font:inherit;min-height:32px}
+.errbox{margin-top:10px;font-size:12px;color:var(--err);background:#fff5f5;border:1px solid #f3d0d2;border-radius:8px;padding:8px 10px;overflow-wrap:anywhere}
+button.sec{background:none;border:1px solid var(--line);border-radius:8px;padding:8px 12px;font:13px var(--font-body);color:var(--pri);cursor:pointer;min-height:40px}
 @media (max-width:768px){.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (max-width:520px){
   header{padding:24px 14px}header h1{font-size:21px}
@@ -80,7 +100,51 @@ footer{text-align:center;color:var(--muted);font-size:12px;padding:20px}
   <span class="badge" id="modeBadge"><svg viewBox='0 0 24 24' width='14' height='14' fill='none' stroke='currentColor' stroke-width='2' stroke-linecap='round' stroke-linejoin='round' style='display:inline-block;vertical-align:middle'><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg> 全程本地处理，文件不上传任何服务器</span>
 </header>
 <main>
+  <div class="tabs" role="tablist" aria-label="功能分区">
+    <button type="button" class="tab on" id="tabNormal" role="tab" aria-selected="true" aria-controls="paneNormal" onclick="switchMainTab('normal')">常规工具</button>
+    <button type="button" class="tab" id="tabBatch" role="tab" aria-selected="false" aria-controls="paneBatch" onclick="switchMainTab('batch')">批量工作台</button>
+  </div>
+
+  <section id="paneNormal" class="pane on" role="tabpanel" aria-labelledby="tabNormal">
   <div id="menu" class="grid"></div>
+  </section>
+
+  <section id="paneBatch" class="pane" role="tabpanel" aria-labelledby="tabBatch">
+    <div class="subtabs" role="tablist" aria-label="批量功能">
+      <button type="button" class="subtab on" id="subRoute" role="tab" aria-selected="true" onclick="switchBatchTab('route')">批量 Word → PDF</button>
+      <button type="button" class="subtab" id="subWord" role="tab" aria-selected="false" onclick="switchBatchTab('word')">Word 无损压缩</button>
+    </div>
+
+    <div class="bcard" id="bRoute">
+      <h2>批量 Word → PDF</h2>
+      <div class="desc">批量把 Word 转为 PDF，文件名沿用主名、仅替换后缀；支持多选文件与打包上传（ZIP）。</div>
+      <div class="drop" id="dropRoute" role="button" tabindex="0" aria-label="选择文件或 ZIP 包：点击或拖拽到这里">点击或拖拽 Word 文件 / ZIP 包到这里（.doc / .docx）</div>
+      <div class="row"><label><input type="checkbox" id="rZip" checked style="width:auto"> 打包为 ZIP 下载（推荐）</label><span id="nasRoute" class="nasline">检测 NAS…</span></div>
+      <div class="filelist" id="listRoute"></div>
+      <div class="bar"><i id="barRoute"></i></div>
+      <button class="go" id="goRoute" disabled>开始批量转换</button>
+      <div class="status" id="stRoute"></div>
+      <div id="outRoute"></div>
+      <div class="note">串行队列调用 NAS 上的 LibreOffice 转换，避免并发过载；上传 NAS 处理，单文件失败不影响其余文件。</div>
+    </div>
+
+    <div class="bcard" id="bWord" style="display:none">
+      <h2>Word 无损压缩</h2>
+      <div class="desc">文字与格式严格保留（OOXML 主部件逐字节不变）；内嵌图片逐张压至 500 KB 以内；输出统一为 .docx，支持批量与打包上传/下载。</div>
+      <div class="drop" id="dropWord" role="button" tabindex="0" aria-label="选择文件或 ZIP 包：点击或拖拽到这里">点击或拖拽 Word 文件 / ZIP 包到这里（.doc / .docx / .wps / .rtf / .odt）</div>
+      <div class="row">
+        <label><input type="checkbox" id="wZip" checked style="width:auto"> 打包为 ZIP 下载（推荐）</label>
+        <label><input type="checkbox" id="wBatch" style="width:auto"> 整包提交（更快，进度按包显示）</label>
+        <span id="nasWord" class="nasline">检测 NAS…</span>
+      </div>
+      <div class="filelist" id="listWord"></div>
+      <div class="bar"><i id="barWord"></i></div>
+      <button class="go" id="goWord" disabled>开始批量压缩</button>
+      <div class="status" id="stWord"></div>
+      <div id="outWord"></div>
+      <div class="note">图片压缩到单张 ≤500 KB 属有损；文字、字号、颜色、表格、页眉页脚等格式无损。旧 .doc 由 LibreOffice 归一为 .docx，复杂版式可能有细微差异。</div>
+    </div>
+  </section>
 
   <div id="panel" class="panel">
     <button class="back" onclick="backToMenu()">← 返回工具列表</button>
@@ -91,7 +155,7 @@ footer{text-align:center;color:var(--muted);font-size:12px;padding:20px}
     <div id="pOut"></div>
   </div>
 </main>
-<footer data-build="v3.5 · 2026-11-25 23:10 PDF 转图片默认 ZIP 打包下载">托管于 GitHub Pages · 纯前端实现 · 数据永不离开你的设备<br><span id="ver">v3.5 · 2026-11-25 23:10 PDF 转图片默认 ZIP 打包下载</span></footer>
+<footer data-build="v4.0 · 2026-12-24 10:38 新增批量工作台：批量 Word 转 PDF 与 Word 无损压缩">托管于 GitHub Pages · 本地工具纯前端处理 · 服务端批量功能上传 NAS 处理<br><span id="ver">v4.0 · 2026-12-24 10:38 新增批量工作台：批量 Word 转 PDF 与 Word 无损压缩</span></footer>
 
 <script src="vendor/pdf-lib.min.js"></script>
 <script src="vendor/pdf.min.js"></script>
@@ -446,6 +510,243 @@ async function serverJob(ep, fd, outName){
   triggerDownload(URL.createObjectURL(blob), outName);
   setStatus(`✅ 完成（${((blob.size/1048576).toFixed(2))} MB，耗时 ${((Date.now()-t0)/1000).toFixed(1)}s），已开始下载`,'ok');
 }
+</script>
+<script id="batchScript">
+// ===== 批量工作台：独立脚本块，仅读取 NAS / NAS_KEY / triggerDownload，不改动上方任何逻辑 =====
+const BATCH_EXT = {
+  route: /\.(docx?|xlsx?|pptx?|wps|rtf|odt)$/i,
+  word:  /\.(docx?|wps|rtf|odt)$/i
+};
+const BATCH = {
+  route: { files: [], busy: false, results: [], errors: [] },
+  word:  { files: [], busy: false, results: [], errors: [] },
+  nasUrl: null
+};
+const B$ = id => document.getElementById(id);
+function switchMainTab(which){
+  const batch = which === 'batch';
+  B$('tabNormal').classList.toggle('on', !batch);
+  B$('tabBatch').classList.toggle('on', batch);
+  B$('tabNormal').setAttribute('aria-selected', !batch);
+  B$('tabBatch').setAttribute('aria-selected', batch);
+  B$('paneNormal').classList.toggle('on', !batch);
+  B$('paneBatch').classList.toggle('on', batch);
+  refreshNasState();
+}
+function switchBatchTab(which){
+  const route = which === 'route';
+  B$('subRoute').classList.toggle('on', route);
+  B$('subWord').classList.toggle('on', !route);
+  B$('subRoute').setAttribute('aria-selected', route);
+  B$('subWord').setAttribute('aria-selected', !route);
+  B$('bRoute').style.display = route ? '' : 'none';
+  B$('bWord').style.display = route ? 'none' : '';
+}
+function refreshNasState(){
+  const url = NAS.url;
+  if(url !== BATCH.nasUrl){ BATCH.nasUrl = url; }
+  const on = !!url;
+  for(const [id, label] of [['nasRoute','NAS 批量转 PDF'],['nasWord','NAS Word 压缩']]){
+    const el = B$(id);
+    el.className = 'nasline ' + (on ? 'ok' : 'bad');
+    el.textContent = on ? '● ' + label + ' 已就绪' : '● NAS 离线，批量功能不可用';
+  }
+  for(const kind of ['route','word']){
+    B$('go' + (kind === 'route' ? 'Route' : 'Word')).disabled =
+      BATCH[kind].busy || BATCH[kind].files.length === 0 || !on;
+  }
+}
+setInterval(refreshNasState, 4000);
+refreshNasState();
+
+function bindBatchDrop(kind){
+  const id = kind === 'route' ? 'dropRoute' : 'dropWord';
+  const drop = B$(id);
+  drop.onclick = () => {
+    const inp = document.createElement('input');
+    inp.type = 'file'; inp.multiple = true;
+    inp.accept = '.zip,.doc,.docx,.wps,.rtf,.odt' + (kind === 'route' ? ',.xls,.xlsx,.ppt,.pptx' : '');
+    inp.onchange = () => { batchAddFiles(kind, inp.files); inp.value = ''; };
+    inp.click();
+  };
+  drop.onkeydown = e => { if(e.key === 'Enter' || e.key === ' '){ e.preventDefault(); drop.click(); } };
+  drop.ondragover = e => { e.preventDefault(); drop.classList.add('on'); };
+  drop.ondragleave = () => drop.classList.remove('on');
+  drop.ondrop = e => { e.preventDefault(); drop.classList.remove('on'); batchAddFiles(kind, e.dataTransfer.files); };
+}
+bindBatchDrop('route'); bindBatchDrop('word');
+
+async function batchExpandZip(zipFile){
+  let zip;
+  try{ zip = await JSZip.loadAsync(await zipFile.arrayBuffer()); }
+  catch(e){ throw new Error('ZIP 包损坏或无法读取：' + zipFile.name); }
+  const out = [];
+  for(const zf of Object.values(zip.files)){
+    if(zf.dir) continue;
+    const name = zf.name.replace(/^\.\//, '');
+    if(name.split('/').some(seg => seg === '..')) continue; // 防路径穿越
+    const blob = await zf.async('blob');
+    out.push(new File([blob], name, {type: ''}));
+  }
+  return out;
+}
+async function batchAddFiles(kind, list){
+  const stId = kind === 'route' ? 'stRoute' : 'stWord';
+  const candidates = [];
+  try{
+    for(const f of Array.from(list)){
+      if(/\.zip$/i.test(f.name)) candidates.push(...await batchExpandZip(f));
+      else candidates.push(f);
+    }
+  }catch(e){ batchSetStatus(kind, '❌ ' + e.message, 'err'); return; }
+  const ok = candidates.filter(f => BATCH_EXT[kind].test(f.name));
+  const ignored = candidates.length - ok.length;
+  const totalSize = BATCH[kind].files.reduce((s,f) => s + f.size, 0) + ok.reduce((s,f) => s + f.size, 0);
+  if(totalSize > 200 * 1048576 || BATCH[kind].files.length + ok.length > 100){
+    batchSetStatus(kind, '❌ 单批上限 200 MB / 100 个文件，请拆分后重试', 'err'); return;
+  }
+  if(!ok.length){ batchSetStatus(kind, '❌ 未找到受支持的 Word 文件' + (ignored ? `（忽略 ${ignored} 个其他文件）` : ''), 'err'); return; }
+  BATCH[kind].files.push(...ok);
+  BATCH[kind].results = []; BATCH[kind].errors = [];
+  batchRenderList(kind);
+  batchSetStatus(kind, `已选 ${BATCH[kind].files.length} 个文件${ignored ? `，忽略 ${ignored} 个非 Word 文件` : ''}`, '');
+}
+function batchRenderList(kind){
+  const listId = kind === 'route' ? 'listRoute' : 'listWord';
+  B$(listId).innerHTML = BATCH[kind].files.map((f,i) =>
+    `<div class="f"><span>${i+1}. ${f.name}（${(f.size/1048576).toFixed(2)} MB）</span><button type="button" class="rm" aria-label="移除 ${f.name}" onclick="batchRemove('${kind}',${i})">✕</button></div>`
+  ).join('');
+  refreshNasState();
+}
+function batchRemove(kind, i){ BATCH[kind].files.splice(i,1); batchRenderList(kind); }
+function batchSetStatus(kind, msg, cls){
+  const el = B$(kind === 'route' ? 'stRoute' : 'stWord');
+  el.textContent = msg || ''; el.className = 'status ' + (cls || '');
+}
+function batchProgress(kind, done, total){
+  const bar = B$(kind === 'route' ? 'barRoute' : 'barWord');
+  bar.style.width = (total ? Math.round(done / total * 100) : 0) + '%';
+}
+function batchSetOut(kind, html){ B$(kind === 'route' ? 'outRoute' : 'outWord').innerHTML = html || ''; }
+function batchOutName(name, ext){
+  const clean = name.replace(/^\.\//, '');
+  const i = clean.lastIndexOf('/');
+  const dir = i >= 0 ? clean.slice(0, i + 1) : '';
+  const base = i >= 0 ? clean.slice(i + 1) : clean;
+  const stem = base.replace(/\.[^.]+$/, '') || '未命名';
+  return dir + stem + ext;
+}
+function batchAsciiName(name){
+  const ext = (name.match(/\.[a-z0-9]+$/i) || ['.docx'])[0].toLowerCase();
+  return 'batch_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2,8) + ext;
+}
+async function batchPostFile(ep, file, outName){
+  const t0 = Date.now();
+  const fd = new FormData();
+  // 上传用 ASCII 临时名，规避 Stirling 对浏览器 multipart 中文 fileInput 的解析缺陷；
+  // 输出名由前端按原文件名改后缀，保证中文名沿用。
+  fd.append('fileInput', file, batchAsciiName(file.name));
+  try{
+    const r = await fetch(NAS.url + ep, {method:'POST', headers:{'X-Pdf-Key':NAS_KEY}, body:fd});
+    const blob = await r.blob();
+    if(!r.ok){
+      let msg = '';
+      try{ msg = (await blob.text()).slice(0, 160); }catch(e){}
+      return {ok:false, error:'服务器返回 ' + r.status + (msg ? '：' + msg : '')};
+    }
+    if(blob.size < 100) return {ok:false, error:'服务器返回空文件'};
+    return {ok:true, blob, ms: Date.now() - t0};
+  }catch(e){ return {ok:false, error: e.message || '网络错误'}; }
+}
+async function batchRun(kind){
+  if(!NAS.url){ batchSetStatus(kind, '❌ NAS 不在线，批量功能暂不可用', 'err'); return; }
+  BATCH[kind].busy = true; BATCH[kind].results = []; BATCH[kind].errors = [];
+  batchProgress(kind, 0, 1); batchSetOut(kind, ''); refreshNasState();
+  try{
+    if(kind === 'route') await batchRunRoute();
+    else await batchRunWord();
+  }catch(e){ batchSetStatus(kind, '❌ ' + (e.message || '处理失败'), 'err'); }
+  BATCH[kind].busy = false;
+  refreshNasState();
+}
+async function batchRunRoute(){
+  const files = BATCH.route.files;
+  for(let i = 0; i < files.length; i++){
+    const f = files[i], out = batchOutName(f.name, '.pdf');
+    batchSetStatus('route', `转换 ${i+1}/${files.length}：${f.name}…`);
+    const res = await batchPostFile('/api/v1/convert/file/pdf', f, out);
+    if(res.ok){
+      const head = new Uint8Array(await res.blob.slice(0,5).arrayBuffer());
+      const isPdf = String.fromCharCode(...head) === '%PDF-';
+      if(isPdf) BATCH.route.results.push({in:f.name, out, blob:res.blob});
+      else BATCH.route.errors.push({file:f, name:f.name, error:'服务器返回的内容不是 PDF'});
+    } else BATCH.route.errors.push({file:f, name:f.name, error:res.error});
+    batchProgress('route', i + 1, files.length);
+  }
+  batchFinish('route', '批量转PDF结果.zip', '批量 Word→PDF');
+}
+async function batchRunWord(){
+  const files = BATCH.word.files;
+  const useBatch = !!B$('wBatch').checked && files.length > 1;
+  if(useBatch){
+    batchSetStatus('word', `整包提交 ${files.length} 个文件到 NAS 压缩（LibreOffice 归一中）…`);
+    const fd = new FormData();
+    fd.append('names', JSON.stringify(files.map(f => f.name)));
+    files.forEach((f, i) => fd.append('fileInput', f, 'batch_' + i + (f.name.match(/\.[a-z0-9]+$/i) || ['.docx'])[0].toLowerCase()));
+    try{
+      const r = await fetch(NAS.url + '/api/v1/word/compress-batch', {method:'POST', headers:{'X-Pdf-Key':NAS_KEY}, body:fd});
+      if(!r.ok) throw new Error('服务器返回 ' + r.status);
+      const blob = await r.blob();
+      triggerDownload(URL.createObjectURL(blob), 'Word压缩结果.zip');
+      batchProgress('word', files.length, files.length);
+      batchSetStatus('word', `✅ 整包完成：${files.length} 个文件已打包为 ZIP（含 report.json 明细），已开始下载`, 'ok');
+    }catch(e){ batchSetStatus('word', '❌ 整包提交失败：' + e.message, 'err'); }
+    return;
+  }
+  for(let i = 0; i < files.length; i++){
+    const f = files[i], out = batchOutName(f.name, '.docx');
+    batchSetStatus('word', `压缩 ${i+1}/${files.length}：${f.name}…`);
+    const res = await batchPostFile('/api/v1/word/compress', f, out);
+    if(res.ok) BATCH.word.results.push({in:f.name, out, blob:res.blob});
+    else BATCH.word.errors.push({file:f, name:f.name, error:res.error});
+    batchProgress('word', i + 1, files.length);
+  }
+  batchFinish('word', 'Word压缩结果.zip', 'Word 无损压缩');
+}
+async function batchFinish(kind, zipName, title){
+  const {results, errors} = BATCH[kind];
+  const useZip = (kind === 'route' ? B$('rZip').checked : B$('wZip').checked) || results.length > 1;
+  if(results.length){
+    if(useZip){
+      batchSetStatus(kind, `正在打包 ${results.length} 个结果…`);
+      const zip = new JSZip();
+      const report = [];
+      for(const r of results){ zip.file(r.out, r.blob); report.push({in:r.in, out:r.out, ok:true, bytes:r.blob.size}); }
+      for(const e of errors) report.push({in:e.name, ok:false, error:e.error});
+      zip.file('report.json', JSON.stringify(report, null, 2));
+      const zblob = await zip.generateAsync({type:'blob'});
+      triggerDownload(URL.createObjectURL(zblob), zipName);
+    } else {
+      for(const r of results) triggerDownload(URL.createObjectURL(r.blob), r.out);
+    }
+  }
+  const msg = `✅ ${title}完成：成功 ${results.length}/${results.length + errors.length}` +
+    (errors.length ? `，失败 ${errors.length} 个（见下方明细）` : '，已开始下载');
+  batchSetStatus(kind, msg, errors.length ? '' : 'ok');
+  batchSetOut(kind, errors.length
+    ? `<div class="errbox"><b>失败明细：</b><br>${errors.map(e => e.name + ' → ' + e.error).join('<br>')}</div>` +
+      `<div class="row"><button type="button" class="sec" onclick="batchRetryFailed('${kind}')">仅重试失败项（${errors.length}）</button></div>`
+    : '');
+}
+function batchRetryFailed(kind){
+  const failed = BATCH[kind].errors.map(e => e.file).filter(Boolean);
+  BATCH[kind].files = failed;
+  BATCH[kind].errors = []; BATCH[kind].results = [];
+  batchRenderList(kind);
+  if(failed.length) batchRun(kind);
+}
+B$('goRoute').onclick = () => batchRun('route');
+B$('goWord').onclick  = () => batchRun('word');
 </script>
 </body>
 </html>

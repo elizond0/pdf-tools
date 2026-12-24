@@ -1,0 +1,130 @@
+"""确定性单测：验证图片 ≤500KB、OOXML 主部件逐字节无损、去冗余与命名规则。"""
+from __future__ import annotations
+
+import io
+import os
+import posixpath
+import random
+import tempfile
+import zipfile
+
+from PIL import Image
+from docx import Document
+
+from compressor import (
+    MAX_IMAGE_BYTES,
+    CompressError,
+    compress_image_bytes,
+    normalize_docx_bytes,
+    process_one,
+    safe_out_name,
+)
+
+
+def _big_jpeg(seed: int = 7) -> bytes:
+    random.seed(seed)
+    w, h = 1200, 900
+    im = Image.new("RGB", (w, h))
+    px = im.load()
+    for y in range(h):
+        for x in range(w):
+            px[x, y] = (
+                (x * 7 + y * 3 + random.randint(0, 60)) % 256,
+                (y * 5 + random.randint(0, 80)) % 256,
+                (x * 3 + y * 11 + random.randint(0, 50)) % 256,
+            )
+    buf = io.BytesIO()
+    im.save(buf, "JPEG", quality=95, subsampling=0)
+    return buf.getvalue()
+
+
+def _small_png() -> bytes:
+    im = Image.new("RGBA", (64, 64), (30, 120, 200, 128))
+    buf = io.BytesIO()
+    im.save(buf, "PNG", optimize=True)
+    return buf.getvalue()
+
+
+def _make_docx(path: str, big: bytes, small: bytes) -> dict[str, bytes]:
+    d = Document()
+    d.add_heading("标题 · 格式无损验证", 0)
+    d.add_paragraph("正文：加粗与颜色必须保持。")
+    d.add_picture(io.BytesIO(big))
+    d.add_picture(io.BytesIO(small))
+    d.save(path)
+    with zipfile.ZipFile(path) as z:
+        return {n: z.read(n) for n in z.namelist()}
+
+
+def test_compress_image_bytes():
+    big = _big_jpeg()
+    assert len(big) > MAX_IMAGE_BYTES
+    out, name, resized, over = compress_image_bytes(big, "word/media/image1.jpeg")
+    assert len(out) <= MAX_IMAGE_BYTES and not over and name == "word/media/image1.jpeg"
+    small = _small_png()
+    out2, name2, _, _ = compress_image_bytes(small, "word/media/image2.png")
+    assert out2 == small and name2 == "word/media/image2.png"  # 小图原字节不动
+    raw_emf = b"\x01\x00\x00\x00" + b"X" * (MAX_IMAGE_BYTES + 10)
+    out3, name3, _, _ = compress_image_bytes(raw_emf, "word/media/image3.emf")
+    assert out3 == raw_emf  # 矢量不动
+
+
+def test_normalize_docx_bytes_lossless_text_and_media_limit():
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "源.docx")
+        parts = _make_docx(src, _big_jpeg(), _small_png())
+        # 注入未引用媒体与缩略图（python-docx 已自带 thumbnail 时不重复注入）
+        with zipfile.ZipFile(src, "a", zipfile.ZIP_STORED) as z:
+            z.writestr("word/media/orphan.png", b"\x89PNG\r\n\x1a\n" + os.urandom(80000))
+            if not any(n.lower().startswith("docprops/thumbnail.") for n in z.namelist()):
+                z.writestr("docProps/thumbnail.jpeg", os.urandom(30000))
+        raw = open(src, "rb").read()
+        packed, stats = normalize_docx_bytes(raw)
+        with zipfile.ZipFile(io.BytesIO(packed)) as z:
+            names = z.namelist()
+            assert "word/document.xml" in names
+            assert z.read("word/document.xml") == parts["word/document.xml"], "正文 XML 非逐字节一致"
+            assert z.read("word/styles.xml") == parts["word/styles.xml"], "样式 XML 非逐字节一致"
+            assert "word/media/orphan.png" not in names, "未引用媒体未清理"
+            assert not any(n.lower().startswith("docprops/thumbnail.") for n in names)
+            media = [n for n in names if n.startswith("word/media/")]
+            assert len(media) == 2
+            for n in media:
+                assert len(z.read(n)) <= MAX_IMAGE_BYTES, f"{n} 超过 500KB"
+            # 所有 rels Target 指向的 media 都存在
+            for n in names:
+                if n.endswith(".rels"):
+                    import re
+                    base = posixpath.dirname(posixpath.dirname(n))
+                    for t in re.findall(rb'Target="([^"]+)"', z.read(n)):
+                        s = t.decode()
+                        if s.startswith("http"):
+                            continue
+                        p = posixpath.normpath(s.lstrip("/") if s.startswith("/") else posixpath.join(base, s))
+                        if p.startswith("word/media/"):
+                            assert p in names, f"悬空媒体引用 {p}"
+        assert len(stats) == 2
+        assert len(packed) < len(raw) * 0.5, "压缩率未达预期"
+
+
+def test_process_one_and_invalid():
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "季度报告（终版）.docx")
+        _make_docx(src, _big_jpeg(), _small_png())
+        res = process_one(open(src, "rb").read(), "季度报告（终版）.docx")
+        assert res.out_name == "季度报告（终版）.docx"
+        assert res.normalized_from is None
+        assert len(res.data) < res.orig_bytes
+    try:
+        process_one(b"not a zip", "坏文件.docx")
+        raise AssertionError("应抛出 CompressError")
+    except CompressError:
+        pass
+    assert safe_out_name("a/b/合同.doc") == "合同.docx"
+
+
+if __name__ == "__main__":
+    test_compress_image_bytes()
+    test_normalize_docx_bytes_lossless_text_and_media_limit()
+    test_process_one_and_invalid()
+    print("ALL PASS: 3/3")
