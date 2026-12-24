@@ -16,7 +16,7 @@ from fastapi.responses import Response
 from compressor import (
     MAX_BATCH_UPLOAD,
     CompressError,
-    compress_pdf_lossless,
+    compress_pdf_lossless_info,
     process_one,
     safe_out_name,
 )
@@ -69,7 +69,7 @@ async def compress_pdf(fileInput: UploadFile = File(...)):
     raw = await fileInput.read()
     orig_name = fileInput.filename or "未命名.pdf"
     try:
-        out, changed = compress_pdf_lossless(raw, orig_name)
+        out, changed, reason = compress_pdf_lossless_info(raw, orig_name)
     except CompressError as e:
         return Response(
             content=json.dumps({"error": str(e)}, ensure_ascii=False).encode("utf-8"),
@@ -83,6 +83,7 @@ async def compress_pdf(fileInput: UploadFile = File(...)):
             "Content-Disposition": _content_disposition(safe_out_name(orig_name, ".pdf")),
             "X-Compress-Stats": json.dumps({
                 "origBytes": len(raw), "outBytes": len(out), "changed": changed,
+                "skippedReason": reason,
             }),
         },
     )
@@ -109,11 +110,12 @@ async def compress_batch(fileInput: list[UploadFile] = File(...), names: str | N
                 raise CompressError("整批超过 300 MB 上限")
             ext = posixpath.splitext(name)[1].lower()
             if ext == ".pdf":
-                out, changed = compress_pdf_lossless(raw, name)
+                out, changed, reason = compress_pdf_lossless_info(raw, name)
                 items.append({
                     "in": name, "out": safe_out_name(name, ".pdf"), "ok": True,
                     "origBytes": len(raw), "outBytes": len(out),
                     "images": 0, "normalizedFrom": None, "pdfLosslessChanged": changed,
+                    "skippedReason": reason,
                     "_data": out,
                 })
             else:

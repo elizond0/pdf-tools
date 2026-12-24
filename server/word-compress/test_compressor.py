@@ -17,6 +17,8 @@ from compressor import (
     CompressError,
     compress_image_bytes,
     compress_pdf_lossless,
+    compress_pdf_lossless_info,
+    _start_quality,
     normalize_docx_bytes,
     process_one,
     safe_out_name,
@@ -169,10 +171,37 @@ def test_compress_pdf_lossless():
         pass
 
 
+def test_pdf_skipped_reason_and_quality_start():
+    """BUG-6 / BUG-7：加密与无收益 PDF 有明确跳过原因；大图从低质量档起步仍达标。"""
+    import subprocess
+    from reportlab.pdfgen import canvas
+    assert _start_quality(8 * 1024 * 1024) > _start_quality(600 * 1024)
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "a.pdf")
+        enc = os.path.join(td, "enc.pdf")
+        c = canvas.Canvas(src)
+        c.drawString(72, 720, "skip reason check")
+        c.showPage(); c.save()
+        subprocess.run(["qpdf", "--encrypt", "u", "o", "256", "--", src, enc],
+                       check=True, capture_output=True)
+        out, changed, reason = compress_pdf_lossless_info(open(enc, "rb").read(), "enc.pdf")
+        assert not changed and reason == "encrypted"
+        assert out == open(enc, "rb").read()
+        fat = os.path.join(td, "fat.pdf")
+        subprocess.run(["qpdf", "--stream-data=uncompress", "--object-streams=disable", src, fat],
+                       check=True, capture_output=True)
+        out3, changed3, reason3 = compress_pdf_lossless_info(open(fat, "rb").read(), "fat.pdf")
+        assert changed3 and reason3 is None and out3.startswith(b"%PDF-")
+        # 已最优的 PDF 再压一次应标记 no_gain
+        out4, changed4, reason4 = compress_pdf_lossless_info(out3, "opt.pdf")
+        assert not changed4 and reason4 == "no_gain" and out4 == out3
+
+
 if __name__ == "__main__":
     test_compress_image_bytes()
     test_normalize_docx_bytes_lossless_text_and_media_limit()
     test_process_one_and_invalid()
     test_thumbnail_rel_cleanup()
     test_compress_pdf_lossless()
-    print("ALL PASS: 5/5")
+    test_pdf_skipped_reason_and_quality_start()
+    print("ALL PASS: 6/6")

@@ -96,6 +96,25 @@ def _encode_png(im: Image.Image, max_side: int, colors: int | None) -> bytes:
     return buf.getvalue()
 
 
+def _start_quality(raw_len: int) -> int:
+    """按原图字节数估算起始质量档位，减少大图多轮无效编码（BUG-7）。"""
+    ratio = MAX_IMAGE_BYTES / max(raw_len, 1)
+    for threshold, q in ((0.55, 82), (0.30, 72), (0.16, 62), (0.08, 52)):
+        if ratio >= threshold:
+            return IMAGE_QUALITY_STEPS.index(q)
+    return IMAGE_QUALITY_STEPS.index(42)
+
+
+def _start_png_colors(raw_len: int) -> int:
+    """按原图字节数估算 PNG 调色板起始档位。"""
+    ratio = MAX_IMAGE_BYTES / max(raw_len, 1)
+    if ratio >= 0.50:
+        return 0
+    if ratio >= 0.20:
+        return 1
+    return 2
+
+
 def compress_image_bytes(raw: bytes, path: str) -> tuple[bytes, str, bool, bool]:
     """把单张图片压到 <= MAX_IMAGE_BYTES。
 
@@ -120,10 +139,14 @@ def compress_image_bytes(raw: bytes, path: str) -> tuple[bytes, str, bool, bool]
         best_resized = False
         best_path = path
 
+        q_start = _start_quality(len(raw))
+        c_start = _start_png_colors(len(raw))
+        png_colors = (None, 256, 128, 64)
+
         # 策略 A：同格式压缩，优先保原尺寸与原扩展名（不改 rels）
         if ext in (".jpg", ".jpeg"):
             for side in IMAGE_SIDE_STEPS:
-                for q in IMAGE_QUALITY_STEPS:
+                for q in IMAGE_QUALITY_STEPS[q_start:]:
                     cand = _encode_jpeg(im, side, q)
                     if best is None or len(cand) < len(best):
                         best, best_resized, best_path = cand, side > 0, path
@@ -131,7 +154,7 @@ def compress_image_bytes(raw: bytes, path: str) -> tuple[bytes, str, bool, bool]
                         return cand, path, side > 0, False
         elif ext == ".png":
             for side in IMAGE_SIDE_STEPS:
-                for colors in (None, 256, 128, 64):
+                for colors in png_colors[c_start:]:
                     cand = _encode_png(im, side, colors)
                     if best is None or len(cand) < len(best):
                         best, best_resized, best_path = cand, side > 0, path
@@ -144,7 +167,7 @@ def compress_image_bytes(raw: bytes, path: str) -> tuple[bytes, str, bool, bool]
         # 策略 B：转为 JPEG（同步改扩展名，由上层改写 rels）
         new_path = posixpath.splitext(path)[0] + ".jpg"
         for side in IMAGE_SIDE_STEPS:
-            for q in IMAGE_QUALITY_STEPS:
+            for q in IMAGE_QUALITY_STEPS[q_start:]:
                 cand = _encode_jpeg(im, side, q)
                 if best is None or len(cand) < len(best):
                     best, best_resized, best_path = cand, side > 0, new_path
@@ -331,10 +354,10 @@ def process_one(data: bytes, filename: str) -> CompressResult:
     )
 
 
-def compress_pdf_lossless(data: bytes, filename: str = "") -> tuple[bytes, bool]:
+def compress_pdf_lossless_info(data: bytes, filename: str = "") -> tuple[bytes, bool, str | None]:
     """qpdf 严格无损对象流重构：不降采样、不重编码图片。
 
-    返回 (输出字节, 是否真正压缩)。加密/损坏/压不动时原样返回 (data, False)。
+    返回 (输出字节, 是否真正压缩, 跳过原因)。加密/损坏/压不动时原样返回 (data, False, reason)。
     """
     if len(data) > MAX_SINGLE_UPLOAD:
         raise CompressError("单文件超过 100 MB 上限")
@@ -355,9 +378,17 @@ def compress_pdf_lossless(data: bytes, filename: str = "") -> tuple[bytes, bool]
         except subprocess.TimeoutExpired as e:
             raise CompressError("PDF 无损压缩超时（120 秒）") from e
         if proc.returncode != 0 or not os.path.isfile(outp):
-            return data, False
+            err = (proc.stderr or b"").decode("utf-8", errors="replace").lower()
+            reason = "encrypted" if ("password" in err or "encrypted" in err) else "invalid_or_unsupported"
+            return data, False, reason
         with open(outp, "rb") as f:
             res = f.read()
         if len(res) >= len(data):
-            return data, False
-        return res, True
+            return data, False, "no_gain"
+        return res, True, None
+
+
+def compress_pdf_lossless(data: bytes, filename: str = "") -> tuple[bytes, bool]:
+    """兼容包装：返回 (输出字节, 是否真正压缩)。"""
+    out, changed, _ = compress_pdf_lossless_info(data, filename)
+    return out, changed

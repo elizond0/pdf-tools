@@ -120,6 +120,7 @@ button.sec{background:none;border:1px solid var(--line);border-radius:8px;paddin
       <div class="desc">Word 先无损压缩再转 PDF，文件名沿用主名、仅替换后缀；包内 PDF 仅做严格无损压缩、不转换格式。支持多选与打包上传（ZIP），单批 ≤300 MB。</div>
       <div class="drop" id="dropRoute" role="button" tabindex="0" aria-label="选择文件或 ZIP 包：点击或拖拽到这里">点击或拖拽 Word / PDF 文件 / ZIP 包到这里（.doc / .docx / .wps / .rtf / .odt / .pdf）</div>
       <div class="row"><label><input type="checkbox" id="rZip" checked style="width:auto"> 打包为 ZIP 下载（推荐）</label><span id="nasRoute" class="nasline">检测 NAS…</span></div>
+      <div class="row" style="margin-bottom:0"><button type="button" class="sec" onclick="batchClear('route')">清空列表</button><span class="small" id="cntRoute"></span></div>
       <div class="filelist" id="listRoute"></div>
       <div class="bar"><i id="barRoute"></i></div>
       <button class="go" id="goRoute" disabled>开始批量转换</button>
@@ -137,6 +138,7 @@ button.sec{background:none;border:1px solid var(--line);border-radius:8px;paddin
         <label><input type="checkbox" id="wBatch" style="width:auto"> 整包提交（更快；含 PDF 时自动逐文件）</label>
         <span id="nasWord" class="nasline">检测 NAS…</span>
       </div>
+      <div class="row" style="margin-bottom:0"><button type="button" class="sec" onclick="batchClear('word')">清空列表</button><span class="small" id="cntWord"></span></div>
       <div class="filelist" id="listWord"></div>
       <div class="bar"><i id="barWord"></i></div>
       <button class="go" id="goWord" disabled>开始批量压缩</button>
@@ -155,7 +157,7 @@ button.sec{background:none;border:1px solid var(--line);border-radius:8px;paddin
     <div id="pOut"></div>
   </div>
 </main>
-<footer data-build="v4.1 · 2026-12-24 20:45 支持 300MB 混合包、PDF 严格无损与先压缩再转 PDF">托管于 GitHub Pages · 本地工具纯前端处理 · 服务端批量功能上传 NAS 处理<br><span id="ver">v4.1 · 2026-12-24 20:45 支持 300MB 混合包、PDF 严格无损与先压缩再转 PDF</span></footer>
+<footer data-build="v4.2 · 2026-12-24 23:58 修复全要素测试 7 项问题：同名去重、Office 分流、零结果导出、清空列表、重试与 2 并发">托管于 GitHub Pages · 本地工具纯前端处理 · 服务端批量功能上传 NAS 处理<br><span id="ver">v4.2 · 2026-12-24 23:58 修复全要素测试 7 项问题：同名去重、Office 分流、零结果导出、清空列表、重试与 2 并发</span></footer>
 
 <script src="vendor/pdf-lib.min.js"></script>
 <script src="vendor/pdf.min.js"></script>
@@ -618,6 +620,9 @@ function batchRenderList(kind){
   B$(listId).innerHTML = BATCH[kind].files.map((f,i) =>
     `<div class="f"><span>${i+1}. ${f.name}（${(f.size/1048576).toFixed(2)} MB）</span><button type="button" class="rm" aria-label="移除 ${f.name}" onclick="batchRemove('${kind}',${i})">✕</button></div>`
   ).join('');
+  const total = BATCH[kind].files.reduce((s,f) => s + f.size, 0);
+  B$(kind === 'route' ? 'cntRoute' : 'cntWord').textContent =
+    BATCH[kind].files.length ? `当前 ${BATCH[kind].files.length} 个文件，合计 ${(total/1048576).toFixed(2)} MB` : '';
   if(kind === 'word'){
     const hasPdf = BATCH.word.files.some(f => /\.pdf$/i.test(f.name));
     B$('wBatch').disabled = hasPdf;
@@ -626,6 +631,32 @@ function batchRenderList(kind){
   refreshNasState();
 }
 function batchRemove(kind, i){ BATCH[kind].files.splice(i,1); batchRenderList(kind); }
+function batchClear(kind){
+  if(BATCH[kind].busy) return;
+  BATCH[kind].files = []; BATCH[kind].results = []; BATCH[kind].errors = [];
+  batchRenderList(kind); batchProgress(kind, 0, 1); batchSetOut(kind, '');
+  batchSetStatus(kind, '已清空列表', '');
+}
+function batchUniqueOut(name, used){
+  let out = name, n = 2;
+  const slash = Math.max(0, name.lastIndexOf('/') + (name.includes('/') ? 1 : 0));
+  const base = name.slice(slash);
+  const dot = base.lastIndexOf('.');
+  const stem = dot > 0 ? base.slice(0, dot) : base;
+  const ext = dot > 0 ? base.slice(dot) : '';
+  while(used.has(out)){ out = name.slice(0, slash) + stem + '_' + n + ext; n++; }
+  used.add(out);
+  return out;
+}
+async function batchMapLimit(items, limit, worker){
+  const out = new Array(items.length);
+  let idx = 0;
+  async function loop(){
+    while(idx < items.length){ const i = idx++; out[i] = await worker(items[i], i); }
+  }
+  await Promise.all(Array.from({length: Math.min(limit, items.length)}, loop));
+  return out;
+}
 function batchSetStatus(kind, msg, cls){
   const el = B$(kind === 'route' ? 'stRoute' : 'stWord');
   el.textContent = msg || ''; el.className = 'status ' + (cls || '');
@@ -647,7 +678,7 @@ function batchAsciiName(name){
   const ext = (name.match(/\.[a-z0-9]+$/i) || ['.docx'])[0].toLowerCase();
   return 'batch_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2,8) + ext;
 }
-async function batchPostFile(ep, file, outName){
+async function batchPostOnce(ep, file, outName){
   const t0 = Date.now();
   const fd = new FormData();
   // 上传用 ASCII 临时名，规避 Stirling 对浏览器 multipart 中文 fileInput 的解析缺陷；
@@ -659,11 +690,23 @@ async function batchPostFile(ep, file, outName){
     if(!r.ok){
       let msg = '';
       try{ msg = (await blob.text()).slice(0, 160); }catch(e){}
-      return {ok:false, error:'服务器返回 ' + r.status + (msg ? '：' + msg : '')};
+      return {ok:false, status:r.status, error:'服务器返回 ' + r.status + (msg ? '：' + msg : '')};
     }
-    if(blob.size < 100) return {ok:false, error:'服务器返回空文件'};
-    return {ok:true, blob, ms: Date.now() - t0};
-  }catch(e){ return {ok:false, error: e.message || '网络错误'}; }
+    if(blob.size < 100) return {ok:false, status:r.status, error:'服务器返回空文件'};
+    let stats = null;
+    try{ stats = JSON.parse(r.headers.get('x-compress-stats') || 'null'); }catch(e){}
+    return {ok:true, blob, stats, ms: Date.now() - t0};
+  }catch(e){ return {ok:false, status:0, error: e.message || '网络错误'}; }
+}
+async function batchPostFile(ep, file, outName){
+  // BUG-5：隧道自愈轮换瞬间的 502/530/网络中断自动重试 1 次（POST 幂等）
+  let last = null;
+  for(let attempt = 0; attempt < 2; attempt++){
+    last = await batchPostOnce(ep, file, outName);
+    if(last.ok || (last.status && ![502,503,504,530].includes(last.status))) return last;
+    if(attempt === 0) await new Promise(r => setTimeout(r, 1500));
+  }
+  return last;
 }
 async function batchRun(kind){
   if(!NAS.url){ batchSetStatus(kind, '❌ NAS 不在线，批量功能暂不可用', 'err'); return; }
@@ -677,38 +720,62 @@ async function batchRun(kind){
   refreshNasState();
 }
 async function batchRunRoute(){
-  // 场景 2：Word 先无损压缩（图片 ≤500 KB），再交 Stirling 转 PDF；
+  // 场景 2：仅 Word 类（doc/docx/wps/rtf/odt）先无损压缩再转 PDF；
+  // xls/xlsx/ppt/pptx 直接交 Stirling 转换（BUG-2 回归修复）；
   // 原有 PDF 仅做 qpdf 严格无损对象流重构，压不动则原样保留，不转换、不降采样。
   const files = BATCH.route.files;
-  for(let i = 0; i < files.length; i++){
-    const f = files[i], out = batchOutName(f.name, '.pdf');
-    const isPdf = /\.pdf$/i.test(f.name);
-    batchSetStatus('route', `${isPdf ? '无损压缩' : '先压缩再转换'} ${i+1}/${files.length}：${f.name}…`);
-    let payload = f, ep = '/api/v1/word/compress-pdf-lossless';
-    if(!isPdf){
+  const WORD_RE = /\.(docx?|wps|rtf|odt)$/i, PDF_RE = /\.pdf$/i;
+  let done = 0;
+  const outcomes = await batchMapLimit(files, 2, async f => {
+    const out = batchOutName(f.name, '.pdf');
+    const isPdf = PDF_RE.test(f.name), isWord = WORD_RE.test(f.name);
+    batchSetStatus('route', `${isPdf ? '无损压缩' : (isWord ? '先压缩再转换' : '转换')} ${done+1}/${files.length}：${f.name}…`);
+    let payload = f, ep = '/api/v1/convert/file/pdf';
+    if(isPdf){
+      ep = '/api/v1/word/compress-pdf-lossless';
+    } else if(isWord){
       const c = await batchPostFile('/api/v1/word/compress', f, batchOutName(f.name, '.docx'));
       if(!c.ok){
-        BATCH.route.errors.push({file:f, name:f.name, error:'压缩阶段失败：' + c.error});
-        batchProgress('route', i + 1, files.length); continue;
+        batchProgress('route', ++done, files.length);
+        return {ok:false, file:f, name:f.name, error:'压缩阶段失败：' + c.error};
       }
       const h2 = new Uint8Array(await c.blob.slice(0,2).arrayBuffer());
       if(String.fromCharCode(...h2) !== 'PK'){
-        BATCH.route.errors.push({file:f, name:f.name, error:'压缩阶段返回的内容不是 docx'});
-        batchProgress('route', i + 1, files.length); continue;
+        batchProgress('route', ++done, files.length);
+        return {ok:false, file:f, name:f.name, error:'压缩阶段返回的内容不是 docx'};
       }
       // 压缩产物恒为 docx，临时上传名必须匹配内容类型（.docx）
       payload = new File([c.blob], batchAsciiName('converted.docx'), {type:''});
-      ep = '/api/v1/convert/file/pdf';
     }
     const res = await batchPostFile(ep, payload, out);
+    batchProgress('route', ++done, files.length);
     if(res.ok){
       const head = new Uint8Array(await res.blob.slice(0,5).arrayBuffer());
-      if(String.fromCharCode(...head) === '%PDF-') BATCH.route.results.push({in:f.name, out, blob:res.blob});
-      else BATCH.route.errors.push({file:f, name:f.name, error:'服务器返回的内容不是 PDF'});
-    } else BATCH.route.errors.push({file:f, name:f.name, error:res.error});
-    batchProgress('route', i + 1, files.length);
-  }
+      if(String.fromCharCode(...head) === '%PDF-'){
+        const reason = res.stats && res.stats.skippedReason;
+        return {ok:true, in:f.name, out, blob:res.blob, note: reason === 'encrypted' ? '加密 PDF 已原样保留' : ''};
+      }
+      return {ok:false, file:f, name:f.name, error:'服务器返回的内容不是 PDF'};
+    }
+    return {ok:false, file:f, name:f.name, error:res.error};
+  });
+  for(const o of outcomes){ if(o.ok) BATCH.route.results.push(o); else BATCH.route.errors.push(o); }
   batchFinish('route', '批量转PDF结果.zip', '批量 Word→PDF');
+}
+async function batchPostBatch(fd){
+  let lastErr = null;
+  for(let attempt = 0; attempt < 2; attempt++){
+    try{
+      const r = await fetch(NAS.url + '/api/v1/word/compress-batch', {method:'POST', headers:{'X-Pdf-Key':NAS_KEY}, body:fd});
+      if(!r.ok){
+        lastErr = new Error('服务器返回 ' + r.status);
+        if([502,503,504,530].includes(r.status) && attempt === 0){ await new Promise(z => setTimeout(z, 1500)); continue; }
+        throw lastErr;
+      }
+      return await r.blob();
+    }catch(e){ lastErr = e; if(attempt === 0) await new Promise(z => setTimeout(z, 1500)); }
+  }
+  throw lastErr;
 }
 async function batchRunWord(){
   // 场景 1：Word 统一压缩归一为 .docx；原有 PDF 保持 .pdf 且仅做严格无损压缩。
@@ -720,51 +787,70 @@ async function batchRunWord(){
     fd.append('names', JSON.stringify(files.map(f => f.name)));
     files.forEach((f, i) => fd.append('fileInput', f, 'batch_' + i + (f.name.match(/\.[a-z0-9]+$/i) || ['.docx'])[0].toLowerCase()));
     try{
-      const r = await fetch(NAS.url + '/api/v1/word/compress-batch', {method:'POST', headers:{'X-Pdf-Key':NAS_KEY}, body:fd});
-      if(!r.ok) throw new Error('服务器返回 ' + r.status);
-      const blob = await r.blob();
+      const blob = await batchPostBatch(fd);
       triggerDownload(URL.createObjectURL(blob), 'Word压缩结果.zip');
       batchProgress('word', files.length, files.length);
       batchSetStatus('word', `✅ 整包完成：${files.length} 个文件已打包为 ZIP（含 report.json 明细），已开始下载`, 'ok');
     }catch(e){ batchSetStatus('word', '❌ 整包提交失败：' + e.message, 'err'); }
     return;
   }
-  for(let i = 0; i < files.length; i++){
-    const f = files[i];
+  let done = 0;
+  const outcomes = await batchMapLimit(files, 2, async f => {
     const isPdf = /\.pdf$/i.test(f.name);
     const out = batchOutName(f.name, isPdf ? '.pdf' : '.docx');
-    batchSetStatus('word', `${isPdf ? '无损压缩 PDF' : '压缩'} ${i+1}/${files.length}：${f.name}…`);
+    batchSetStatus('word', `${isPdf ? '无损压缩 PDF' : '压缩'} ${done+1}/${files.length}：${f.name}…`);
     const res = await batchPostFile(isPdf ? '/api/v1/word/compress-pdf-lossless' : '/api/v1/word/compress', f, out);
-    if(res.ok) BATCH.word.results.push({in:f.name, out, blob:res.blob});
-    else BATCH.word.errors.push({file:f, name:f.name, error:res.error});
-    batchProgress('word', i + 1, files.length);
-  }
+    batchProgress('word', ++done, files.length);
+    if(res.ok){
+      const reason = res.stats && res.stats.skippedReason;
+      const note = reason === 'encrypted' ? '加密 PDF 已原样保留'
+        : (reason === 'no_gain' ? 'PDF 无可压缩空间，已原样保留' : '');
+      return {ok:true, in:f.name, out, blob:res.blob, note};
+    }
+    return {ok:false, file:f, name:f.name, error:res.error};
+  });
+  for(const o of outcomes){ if(o.ok) BATCH.word.results.push(o); else BATCH.word.errors.push(o); }
   batchFinish('word', 'Word压缩结果.zip', 'Word 无损压缩');
 }
 async function batchFinish(kind, zipName, title){
   const {results, errors} = BATCH[kind];
-  const useZip = (kind === 'route' ? B$('rZip').checked : B$('wZip').checked) || results.length > 1;
-  if(results.length){
+  const useZip = (kind === 'route' ? B$('rZip').checked : B$('wZip').checked) || results.length > 1 || results.length === 0;
+  if(results.length || errors.length){
     if(useZip){
       batchSetStatus(kind, `正在打包 ${results.length} 个结果…`);
       const zip = new JSZip();
       const report = [];
-      for(const r of results){ zip.file(r.out, r.blob); report.push({in:r.in, out:r.out, ok:true, bytes:r.blob.size}); }
+      const used = new Set();
+      for(const r of results){
+        const out = batchUniqueOut(r.out, used); // BUG-1：同名输出自动去重
+        zip.file(out, r.blob);
+        const row = {in:r.in, out, ok:true, bytes:r.blob.size};
+        if(r.note) row.note = r.note;
+        report.push(row);
+      }
       for(const e of errors) report.push({in:e.name, ok:false, error:e.error});
       zip.file('report.json', JSON.stringify(report, null, 2));
       const zblob = await zip.generateAsync({type:'blob'});
       triggerDownload(URL.createObjectURL(zblob), zipName);
     } else {
-      for(const r of results) triggerDownload(URL.createObjectURL(r.blob), r.out);
+      const used = new Set();
+      for(const r of results){
+        const out = batchUniqueOut(r.out, used);
+        triggerDownload(URL.createObjectURL(r.blob), out);
+      }
     }
   }
+  const notes = results.filter(r => r.note);
   const msg = `✅ ${title}完成：成功 ${results.length}/${results.length + errors.length}` +
+    (notes.length ? `，其中 ${notes.length} 个提示见明细` : '') +
     (errors.length ? `，失败 ${errors.length} 个（见下方明细）` : '，已开始下载');
   batchSetStatus(kind, msg, errors.length ? '' : 'ok');
-  batchSetOut(kind, errors.length
+  const noteHtml = notes.length
+    ? `<div class="note"><b>处理提示：</b><br>${notes.map(r => r.in + ' → ' + r.note).join('<br>')}</div>` : '';
+  batchSetOut(kind, (errors.length
     ? `<div class="errbox"><b>失败明细：</b><br>${errors.map(e => e.name + ' → ' + e.error).join('<br>')}</div>` +
       `<div class="row"><button type="button" class="sec" onclick="batchRetryFailed('${kind}')">仅重试失败项（${errors.length}）</button></div>`
-    : '');
+    : '') + noteHtml);
 }
 function batchRetryFailed(kind){
   const failed = BATCH[kind].errors.map(e => e.file).filter(Boolean);
