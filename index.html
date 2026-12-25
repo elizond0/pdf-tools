@@ -152,7 +152,7 @@ button.sec{background:none;border:1px solid var(--line);border-radius:8px;paddin
       <button class="go" id="goWord" disabled>开始批量压缩</button>
       <div class="status" id="stWord"></div>
       <div id="outWord"></div>
-      <div class="note">图片压缩到单张 ≤500 KB 属有损；文字、字号、颜色、表格、页眉页脚、页边距等版式结构无损。旧 .doc / .wps / .rtf / .odt 由 LibreOffice 归一为 .docx，复杂版式可能有细微差异。处理完成且无失败项后由你点击下载打包结果；失败项可单独重试。</div>
+      <div class="note">图片压缩到单张 ≤500 KB 属有损；文字、字号、颜色、表格、页眉页脚、页边距等版式结构无损。旧 .doc / .wps / .rtf / .odt 由 LibreOffice 归一为 .docx，复杂版式可能有细微差异。处理完成且无失败项后由你点击下载打包结果；失败项可单独重试。已知限制：源文件损坏或含 WPS 私有结构时，NAS 转换引擎可能无法加载（报错 500），系统会给出处理建议。</div>
     </div>
   </section>
 
@@ -923,14 +923,25 @@ async function batchFinish(kind, zipName, title){
       const zip = new JSZip();
       const report = [];
       const used = new Set();
-      for(const r of results){
+      const resByIn = new Map(), errByIn = new Map();
+      for(const r of results){ if(!resByIn.has(r.in)) resByIn.set(r.in, []); resByIn.get(r.in).push(r); }
+      for(const e of errors){ if(!errByIn.has(e.name)) errByIn.set(e.name, []); errByIn.get(e.name).push(e); }
+      const addResult = r => {
         const out = batchUniqueOut(r.out, used); // BUG-1：同名输出自动去重
         zip.file(out, r.blob);
         const row = {in:r.in, out, ok:true, bytes:r.blob.size};
         if(r.note) row.note = r.note;
         report.push(row);
+      };
+      // report.json 严格按输入顺序合并成功与失败项
+      for(const f of BATCH[kind].files){
+        const rs = resByIn.get(f.name);
+        if(rs && rs.length){ addResult(rs.shift()); continue; }
+        const es = errByIn.get(f.name);
+        if(es && es.length){ const e = es.shift(); report.push({in:e.name, ok:false, error:e.error}); }
       }
-      for(const e of errors) report.push({in:e.name, ok:false, error:e.error});
+      for(const arr of resByIn.values()) for(const r of arr) addResult(r);
+      for(const arr of errByIn.values()) for(const e of arr) report.push({in:e.name, ok:false, error:e.error});
       zip.file('report.json', JSON.stringify(report, null, 2));
       b.zipBlob = await zip.generateAsync({type:'blob'});
     }
