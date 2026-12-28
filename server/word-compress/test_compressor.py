@@ -197,6 +197,61 @@ def test_pdf_skipped_reason_and_quality_start():
         assert not changed4 and reason4 == "no_gain" and out4 == out3
 
 
+def test_rels_preserves_same_basename_image():
+    """COR-1：删除 docProps/thumbnail 时不得误删 media/thumbnail.jpeg 的合法关系。"""
+    import io, zipfile
+    from docx import Document
+    with tempfile.TemporaryDirectory() as td:
+        src = os.path.join(td, "同名缩略图.docx")
+        parts = _make_docx(src, _big_jpeg(), _small_png())
+        # 额外塞入一张被正文引用的 word/media/thumbnail.jpeg，其关系指向它
+        media_target = "word/media/thumbnail.jpeg"
+        parts[media_target] = parts["word/media/image2.png"] if "word/media/image2.png" in parts else _small_png()
+        rels_key = "word/_rels/document.xml.rels"
+        r = parts[rels_key].decode("utf-8")
+        r = r.replace("</Relationships>",
+                      '<Relationship Id="rIdThumbImg" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/thumbnail.jpeg"/></Relationships>')
+        parts[rels_key] = r.encode("utf-8")
+        # 正文里引用 rIdThumbImg 确保属于被引用媒体
+        doc_xml = parts["word/document.xml"].decode("utf-8")
+        doc_xml = doc_xml.replace("</w:body>",
+            '<w:p><w:r><w:drawing><wp:inline xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">'
+            '<wp:extent cx="100000" cy="100000"/><wp:docPr id="99" name="t"/><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+            '<a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">'
+            '<pic:nvPicPr><pic:cNvPr id="0" name="t"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="rIdThumbImg" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"/>'
+            '<a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="100000" cy="100000"/></a:xfrm>'
+            '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p></w:body>')
+        parts["word/document.xml"] = doc_xml.encode("utf-8")
+        p2 = os.path.join(td, "in.docx")
+        with zipfile.ZipFile(p2, "w", zipfile.ZIP_DEFLATED) as z:
+            for k, v in parts.items():
+                z.writestr(k, v)
+        res = process_one(open(p2, "rb").read(), "同名缩略图.docx")
+        z = zipfile.ZipFile(io.BytesIO(res.data))
+        assert "word/media/thumbnail.jpeg" in z.namelist(), "正文引用的同名图片不应被删除"
+        doc_rels = z.read("word/_rels/document.xml.rels").decode("utf-8")
+        assert 'Target="media/thumbnail.jpeg"' in doc_rels, "正文图片关系不应被误删"
+        assert b"thumbnail.jpeg" not in z.read("_rels/.rels"), "缩略图关系必须清理"
+
+
+def test_alpha_bmp_keeps_transparency():
+    """COR-2：带透明通道图片压缩后保留透明（PNG 输出且透明像素仍为透明）。"""
+    import numpy as np
+    rng = np.random.default_rng(7)
+    a = rng.integers(0, 256, (900, 900, 4), dtype=np.uint8)
+    a[:, :450, 3] = 0
+    im = Image.fromarray(a, "RGBA")
+    buf = io.BytesIO()
+    im.save(buf, "TIFF")
+    raw = buf.getvalue()
+    assert len(raw) > MAX_IMAGE_BYTES
+    out, path, _, _ = compress_image_bytes(raw, "word/media/alpha.tiff")
+    assert path.endswith(".png"), f"透明图不应转 JPEG，实际 {path}"
+    o = Image.open(io.BytesIO(out))
+    alpha = o.convert("RGBA").split()[3]
+    assert alpha.getpixel((10, 10)) == 0, "透明像素必须保持 alpha=0"
+
+
 if __name__ == "__main__":
     test_compress_image_bytes()
     test_normalize_docx_bytes_lossless_text_and_media_limit()
@@ -204,4 +259,6 @@ if __name__ == "__main__":
     test_thumbnail_rel_cleanup()
     test_compress_pdf_lossless()
     test_pdf_skipped_reason_and_quality_start()
-    print("ALL PASS: 6/6")
+    test_rels_preserves_same_basename_image()
+    test_alpha_bmp_keeps_transparency()
+    print("ALL PASS: 8/8")

@@ -8,8 +8,10 @@ import io
 import os
 import posixpath
 import re
+import signal
 import subprocess
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
 from urllib.parse import unquote
@@ -17,7 +19,8 @@ from urllib.parse import unquote
 from PIL import Image
 
 # ---------- 显式规则常量 ----------
-MAX_IMAGE_BYTES = 500 * 1024          # 500 KB = 512000 B，严格小于该值
+MAX_IMAGE_BYTES = 500 * 1024          # ≤ 500 KB（512000 B）
+REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 MAX_SINGLE_UPLOAD = 100 * 1024 * 1024  # 单文件 100 MB
 MAX_BATCH_UPLOAD = 300 * 1024 * 1024   # 整批 300 MB（覆盖 250 MB 混合包）
 IMAGE_QUALITY_STEPS = (82, 72, 62, 52, 42, 35)
@@ -72,11 +75,17 @@ def _is_valid_image(data: bytes) -> bool:
         return False
 
 
-def _encode_jpeg(im: Image.Image, max_side: int, quality: int) -> bytes:
+def _encode_jpeg(im: Image.Image, max_side: int, quality: int, bg: str = "#FFFFFF") -> bytes:
+    """编码 JPEG；带透明通道时先铺白底合成，避免 convert('RGB') 产生黑底/脏色块。"""
     cur = im.copy()
     if max_side and max(cur.size) > max_side:
         cur.thumbnail((max_side, max_side), Image.LANCZOS)
-    if cur.mode not in ("RGB", "L"):
+    if "A" in cur.getbands():
+        rgba = cur.convert("RGBA")
+        base = Image.new("RGB", rgba.size, bg)
+        base.paste(rgba, mask=rgba.split()[3])
+        cur = base
+    elif cur.mode != "RGB":
         cur = cur.convert("RGB")
     buf = io.BytesIO()
     cur.save(buf, "JPEG", quality=quality, optimize=True, progressive=True)
@@ -160,9 +169,20 @@ def compress_image_bytes(raw: bytes, path: str) -> tuple[bytes, str, bool, bool]
                         best, best_resized, best_path = cand, side > 0, path
                     if len(cand) <= MAX_IMAGE_BYTES:
                         return cand, path, side > 0, False
-        else:
-            # .bmp/.tiff/.webp 等：先试同格式 PNG/JPEG 之外的保底，再统一转 JPEG
-            pass
+        elif has_alpha:
+            # 非 PNG 的透明图（TIFF/WebP/BMP）：编码为 PNG 并同步把扩展名改为 .png，
+            # 避免「PNG 字节 + .tiff 扩展名」不一致；由上层改写 rels 与 Content_Types
+            target_png = posixpath.splitext(path)[0] + ".png"
+            for side in IMAGE_SIDE_STEPS:
+                for colors in png_colors:
+                    cand = _encode_png(im, side, colors)
+                    if best is None or len(cand) < len(best):
+                        best, best_resized, best_path = cand, side > 0, target_png
+                    if len(cand) <= MAX_IMAGE_BYTES:
+                        return cand, target_png, side > 0, False
+            if best is not None:
+                # 仍超限也保留透明 PNG 格式，不转 JPEG
+                return best, best_path, best_resized, len(best) > MAX_IMAGE_BYTES
 
         # 策略 B：转为 JPEG（同步改扩展名，由上层改写 rels）
         new_path = posixpath.splitext(path)[0] + ".jpg"
@@ -206,12 +226,28 @@ def _referenced_media(zf: zipfile.ZipFile) -> set[str]:
     return refs
 
 
-def _rewrite_rels(rels_bytes: bytes, renames: dict[str, str], skip_targets: set[str] | None = None) -> bytes:
-    """把 rels 中旧 media Target 替换为新路径，并移除指向已删除部件的关系。"""
-    if skip_targets:
-        for t in skip_targets:
-            pat = rb'<Relationship\b[^>]*\bTarget="[^"]*' + re.escape(t.encode("utf-8")) + rb'"[^>]*/>'
-            rels_bytes = re.sub(pat, b"", rels_bytes)
+def strip_thumbnail_rels(rels_bytes: bytes) -> bytes:
+    """仅按关系类型精确移除 thumbnail 关系，避免误删正文同名图片（如 media/thumbnail.jpeg）。
+
+    未引用媒体按定义不存在引用关系，直接从包内剔除即可，不修改 .rels。
+    """
+    try:
+        root = ET.fromstring(rels_bytes)
+    except ET.ParseError:
+        return rels_bytes
+    changed = False
+    for rel in list(root):
+        if rel.attrib.get("Type", "").endswith("/thumbnail"):
+            root.remove(rel)
+            changed = True
+    if not changed:
+        return rels_bytes
+    ET.register_namespace("", REL_NS)
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _rewrite_rels(rels_bytes: bytes, renames: dict[str, str]) -> bytes:
+    """把 rels 中旧 media Target 替换为新路径（精确 basename 匹配 media/ 下的项）。"""
     if not renames:
         return rels_bytes
 
@@ -282,7 +318,6 @@ def normalize_docx_bytes(src: bytes) -> tuple[bytes, list[ImageStat]]:
 
         out = io.BytesIO()
         new_exts = {posixpath.splitext(v)[1].lower() for v in renames.values()}
-        skip_targets = {posixpath.basename(s) for s in skip}
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
             for info in zin.infolist():
                 name = info.filename
@@ -291,8 +326,10 @@ def normalize_docx_bytes(src: bytes) -> tuple[bytes, list[ImageStat]]:
                 if name in replacements:
                     data = replacements[name]
                     out_name = renames.get(name, name)
+                elif name == "_rels/.rels":
+                    data, out_name = _rewrite_rels(strip_thumbnail_rels(zin.read(name)), renames), name
                 elif name.endswith(".rels"):
-                    data, out_name = _rewrite_rels(zin.read(name), renames, skip_targets), name
+                    data, out_name = _rewrite_rels(zin.read(name), renames), name
                 elif name == "[Content_Types].xml":
                     data, out_name = _ensure_content_types(zin.read(name), new_exts, skip), name
                 else:
@@ -317,19 +354,30 @@ def normalize_to_docx(data: bytes, filename: str) -> tuple[bytes, str | None]:
         inp = os.path.join(td, "input" + ext)
         with open(inp, "wb") as f:
             f.write(data)
+        # 独立 UserInstallation 隔离 profile，避免残留锁导致后续转换失败；
+        # start_new_session=True 保证超时清理整个进程组（soffice.bin 子进程不残留）。
+        profile_url = "file://" + os.path.join(td, "lo_profile")
+        proc = subprocess.Popen(
+            ["soffice", f"-env:UserInstallation={profile_url}", "--headless", "--norestore",
+             "--nodefault", "--convert-to", "docx", "--outdir", td, inp],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True,
+        )
         try:
-            proc = subprocess.run(
-                ["soffice", "--headless", "--norestore", "--nodefault", "--convert-to", "docx",
-                 "--outdir", td, inp],
-                capture_output=True, timeout=SOFFICE_TIMEOUT, check=False,
-            )
+            stdout, stderr = proc.communicate(timeout=SOFFICE_TIMEOUT)
         except FileNotFoundError as e:
+            proc.kill()
+            proc.communicate()
             raise CompressError("服务端缺少 LibreOffice，无法把旧格式转换为 docx") from e
         except subprocess.TimeoutExpired as e:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            proc.communicate()
             raise CompressError("旧格式转换超时（120 秒）") from e
         outp = os.path.join(td, "input.docx")
         if proc.returncode != 0 or not os.path.isfile(outp):
-            msg = (proc.stderr or proc.stdout or b"").decode("utf-8", errors="replace").strip()[:200]
+            msg = (stderr or stdout or b"").decode("utf-8", errors="replace").strip()[:200]
             raise CompressError(f"LibreOffice 转换失败：{msg or '未生成 docx'}")
         with open(outp, "rb") as f:
             return f.read(), ext
@@ -377,7 +425,8 @@ def compress_pdf_lossless_info(data: bytes, filename: str = "") -> tuple[bytes, 
             raise CompressError("服务端缺少 qpdf，无法执行 PDF 无损压缩") from e
         except subprocess.TimeoutExpired as e:
             raise CompressError("PDF 无损压缩超时（120 秒）") from e
-        if proc.returncode != 0 or not os.path.isfile(outp):
+        # qpdf 退出码 0=成功、2=有警告但已成功生成；仅 3 及以上视为失败
+        if proc.returncode not in (0, 2) or not os.path.isfile(outp):
             err = (proc.stderr or b"").decode("utf-8", errors="replace").lower()
             reason = "encrypted" if ("password" in err or "encrypted" in err) else "invalid_or_unsupported"
             return data, False, reason
